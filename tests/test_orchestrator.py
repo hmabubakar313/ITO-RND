@@ -19,10 +19,26 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
 from agents.orchestrator import run_evaluation_cycle
 from agents.schemas import EvaluationDeps
 from config.settings import Settings
+
+
+@pytest.fixture(autouse=True)
+def _stub_discoverability_gather(monkeypatch):
+    """Avoid DB/cache access in orchestrator tests unless explicitly overridden."""
+
+    async def _fake_gather(draft, similar_posts, settings, *, use_google_trends=False, collector=None):
+        return None, []
+
+    monkeypatch.setattr("agents.orchestrator._gather_discoverability_context", _fake_gather)
+
+
+@pytest.fixture(autouse=True)
+def _stub_telemetry_persist(monkeypatch):
+    monkeypatch.setattr("agents.orchestrator.save_run_metadata", lambda metadata, settings: None)
 
 
 def fake_row(post_id: str = "1") -> dict:
@@ -63,7 +79,10 @@ class _SleepyAgent:
 
     async def run(self, prompt: str, deps) -> SimpleNamespace:
         await asyncio.sleep(self._sleep_s)
-        return SimpleNamespace(output=self._output)
+        return SimpleNamespace(
+            output=self._output,
+            usage=lambda: SimpleNamespace(input_tokens=10, output_tokens=5, requests=1),
+        )
 
 
 class _RaisingAgent:
@@ -77,7 +96,7 @@ def _patch_neighbor_fetch(rows: list[dict]):
     """Patch the 4 collaborators agents.orchestrator._gather_similar_posts
     uses, so tests never touch a real DB or the Gemini API."""
     return (
-        patch("agents.orchestrator.embed_query", return_value=np.zeros(3072, dtype=np.float32)),
+        patch("agents.orchestrator.embed_query", return_value=(np.zeros(3072, dtype=np.float32), 10)),
         patch("agents.orchestrator.find_similar", return_value=rows),
         patch("agents.orchestrator.get_connection", return_value=MagicMock()),
         patch("agents.orchestrator.register_vector"),
@@ -130,6 +149,20 @@ def test_predictor_result_written_separately_from_diagnostics():
     assert state.diagnostics == {"seo": {"seo_score": 5}}
 
 
+def test_run_metadata_populated_with_step_telemetry():
+    p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
+    with p1, p2, p3, p4:
+        predictor = _SleepyAgent({"engagement_score": 88}, sleep_s=0.01)
+        state = asyncio.run(run_evaluation_cycle("draft text", fake_settings(), predictor=predictor))
+
+    assert state.run_metadata is not None
+    step_ids = {step.step_id for step in state.run_metadata.steps}
+    assert "retrieval.embed_query" in step_ids
+    assert "retrieval.vector_search" in step_ids
+    assert "agent.predictor" in step_ids
+    assert state.run_metadata.total_input_tokens >= 10
+
+
 def test_no_state_leaks_between_separate_calls():
     p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
     with p1, p2, p3, p4:
@@ -149,6 +182,60 @@ def test_no_state_leaks_between_separate_calls():
     assert "b_check" not in state_a.diagnostics
     assert "a_check" not in state_b.diagnostics
     assert state_a.errors == [] and state_b.errors == []
+
+
+def test_seo_mode_gemini_only_skips_discoverability_gather():
+    p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
+    with p1, p2, p3, p4:
+        state = asyncio.run(
+            run_evaluation_cycle(
+                "draft text",
+                fake_settings(),
+                diagnostics={"seo": _SleepyAgent({"seo_score": 5}, sleep_s=0.01)},
+                seo_mode="gemini_only",
+            )
+        )
+
+    assert state.errors == []
+    assert state.diagnostics == {"seo": {"seo_score": 5}}
+
+
+def test_corpus_seo_mode_populates_discoverability_context(monkeypatch, _stub_discoverability_gather):
+    p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
+
+    async def _fake_gather(draft, similar_posts, settings, *, use_google_trends=False, collector=None):
+        return (
+            {
+                "corpus_benchmark_text": "- Corpus size: 10 posts",
+                "deterministic": {"deterministic_score": 8.0, "signals": []},
+                "neighbor_summary": "Neighbor 1",
+                "warnings": [],
+            },
+            [],
+        )
+
+    monkeypatch.setattr("agents.orchestrator._gather_discoverability_context", _fake_gather)
+
+    captured: dict = {}
+
+    class _CapturingSeoAgent:
+        async def run(self, prompt, deps=None):
+            captured["seo_mode"] = deps.seo_mode
+            captured["has_context"] = deps.discoverability_context is not None
+            return SimpleNamespace(output={"seo_score": 6})
+
+    with p1, p2, p3, p4:
+        asyncio.run(
+            run_evaluation_cycle(
+                "draft text",
+                fake_settings(),
+                diagnostics={"seo": _CapturingSeoAgent()},
+                seo_mode="corpus",
+            )
+        )
+
+    assert captured["seo_mode"] == "corpus"
+    assert captured["has_context"] is True
 
 
 def test_similar_posts_populated_before_agents_run():
@@ -210,3 +297,67 @@ def test_real_pydantic_ai_agent_with_test_model():
 
     assert state.diagnostics == {"real_agent": {"result": "stub diagnostic output"}}
     assert state.errors == []
+
+
+# ── Personalization: user_id / voice_profile ──────────────────────────────
+
+
+def test_user_id_scopes_neighbor_fetch_and_populates_voice_profile():
+    """When user_id is given, find_similar() should be called with it, and
+    a fetched voice profile should end up on state + be visible to agents
+    via deps.voice_profile."""
+    rows = [fake_row("1")]
+    profile = {"dominant_tone": "casual", "sample_size": 5}
+
+    captured: dict = {}
+
+    class _CapturingAgent:
+        async def run(self, prompt, deps):
+            captured["voice_profile"] = deps.voice_profile
+            return SimpleNamespace(output={"ok": True})
+
+    p1, p2, p3, p4 = _patch_neighbor_fetch(rows)
+    with p1, p2, p3, p4, patch(
+        "agents.orchestrator.get_user_voice_profile", return_value=profile
+    ) as mock_voice, patch(
+        "agents.orchestrator.get_follower_count", return_value=1200
+    ):
+        state = asyncio.run(
+            run_evaluation_cycle(
+                "draft text",
+                fake_settings(),
+                diagnostics={"capture": _CapturingAgent()},
+                user_id="user-1",
+            )
+        )
+
+    mock_voice.assert_called_once()
+    assert mock_voice.call_args[0][1] == "user-1"
+    assert state.voice_profile == profile
+    assert captured["voice_profile"] == profile
+
+
+def test_no_user_id_never_calls_voice_profile():
+    """Without a user_id, get_user_voice_profile must not be touched at
+    all — non-personalized calls behave exactly as before this feature."""
+    p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
+    with p1, p2, p3, p4, patch("agents.orchestrator.get_user_voice_profile") as mock_voice:
+        state = asyncio.run(run_evaluation_cycle("draft text", fake_settings()))
+
+    mock_voice.assert_not_called()
+    assert state.voice_profile is None
+
+
+def test_use_voice_profile_false_skips_profile_even_with_user_id():
+    p1, p2, p3, p4 = _patch_neighbor_fetch([fake_row("1")])
+    with p1, p2, p3, p4, patch("agents.orchestrator.get_user_voice_profile") as mock_voice, patch(
+        "agents.orchestrator.get_follower_count", return_value=None
+    ):
+        state = asyncio.run(
+            run_evaluation_cycle(
+                "draft text", fake_settings(), user_id="user-1", use_voice_profile=False
+            )
+        )
+
+    mock_voice.assert_not_called()
+    assert state.voice_profile is None

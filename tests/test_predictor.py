@@ -8,7 +8,13 @@ from pydantic_ai.models.test import TestModel
 
 from agents.diagnostics import build_diagnostic_agents
 from agents.orchestrator import run_evaluation_cycle
-from agents.predictor import PredictorOutput, build_predictor_agent, build_predictor_prompt
+from agents.predictor import (
+    PredictorOutput,
+    apply_deterministic_prediction,
+    build_predictor_agent,
+    build_predictor_prompt,
+)
+from agents.prompt_safety import PROMPT_DATA_PREAMBLE
 from agents.schemas import EvaluationDeps
 from api.schemas import SimilarPost
 from config.settings import Settings
@@ -47,7 +53,7 @@ def fake_settings() -> Settings:
 
 def _patch_neighbor_fetch(rows: list[dict]):
     return (
-        patch("agents.orchestrator.embed_query", return_value=np.zeros(3072, dtype=np.float32)),
+        patch("agents.orchestrator.embed_query", return_value=(np.zeros(3072, dtype=np.float32), 10)),
         patch("agents.orchestrator.find_similar", return_value=rows),
         patch("agents.orchestrator.get_connection", return_value=MagicMock()),
         patch("agents.orchestrator.register_vector"),
@@ -62,6 +68,8 @@ def test_predictor_prompt_includes_neighbor_context():
 
     prompt = build_predictor_prompt(deps)
 
+    assert PROMPT_DATA_PREAMBLE in prompt
+    assert "<post_content>" in prompt
     assert "Draft post about a product launch" in prompt
     assert "Neighbor 1" in prompt
     assert "Total engagement: 26" in prompt
@@ -74,6 +82,163 @@ def test_predictor_prompt_handles_zero_neighbors():
 
     assert "Draft without neighbors" in prompt
     assert "No comparable historical posts were found" in prompt
+
+
+def test_predictor_prompt_omits_audience_adjusted_lines_when_absent():
+    """A neighbor with no follower-normalized data (the default, non-
+    enriched path) must produce a prompt with none of the optional lines —
+    byte-identical behavior to before T6 Point 1 existed."""
+    deps = EvaluationDeps(draft_content="Draft post.", similar_posts=[fake_post("abc")])
+
+    prompt = build_predictor_prompt(deps)
+
+    assert "Author follower count" not in prompt
+    assert "Engagement rate" not in prompt
+    assert "Audience-adjusted percentile" not in prompt
+
+
+def test_predictor_prompt_includes_audience_adjusted_lines_when_present():
+    post = SimilarPost(
+        post_id="abc",
+        content="Strong launch post with a clear hook and direct CTA.",
+        likes=20,
+        comments=4,
+        shares=2,
+        total_engagement=26,
+        engagement_percentile=82.0,
+        engagement_zscore=1.1,
+        cosine_distance=0.04,
+        follower_count=500,
+        engagement_rate=0.052,
+        audience_adjusted_percentile=91.0,
+    )
+    deps = EvaluationDeps(
+        draft_content="Draft post.",
+        similar_posts=[post],
+        neighbor_prediction={
+            "percentile": 88.5,
+            "total_engagement_estimate": 40,
+            "method": "audience_adjusted",
+            "coverage": 1,
+            "neighbor_count": 1,
+        },
+    )
+
+    prompt = build_predictor_prompt(deps)
+
+    assert "Author follower count: 500" in prompt
+    assert "Engagement rate (engagement/follower): 0.0520" in prompt
+    assert "Audience-adjusted percentile: 91.0" in prompt
+    assert "Deterministic prediction" in prompt
+    assert "audience-adjusted (reach-normalized)" in prompt
+    assert "88.5" in prompt
+
+
+def test_predictor_prompt_prioritizes_audience_adjusted_reasoning_when_method_is_adjusted():
+    post = SimilarPost(
+        post_id="abc",
+        content="Strong launch post.",
+        likes=20,
+        comments=4,
+        shares=2,
+        total_engagement=26,
+        engagement_percentile=82.0,
+        engagement_zscore=1.1,
+        cosine_distance=0.04,
+        audience_adjusted_percentile=91.0,
+        follower_count=500,
+        engagement_rate=0.052,
+    )
+    deps = EvaluationDeps(
+        draft_content="Draft post.",
+        similar_posts=[post],
+        neighbor_prediction={
+            "percentile": 88.5,
+            "total_engagement_estimate": 40,
+            "method": "audience_adjusted",
+            "coverage": 1,
+            "neighbor_count": 1,
+        },
+    )
+
+    prompt = build_predictor_prompt(deps)
+
+    assert "audience-adjusted percentile is plausible" in prompt
+    assert "raw view/like totals" in prompt
+
+
+def test_predictor_prompt_includes_draft_author_follower_context():
+    deps = EvaluationDeps(
+        draft_content="Draft post.",
+        similar_posts=[fake_post("abc")],
+        draft_follower_count=1200,
+        neighbor_prediction={
+            "percentile": 70.0,
+            "total_engagement_estimate": 50,
+            "method": "raw_fallback",
+            "coverage": 0,
+            "neighbor_count": 1,
+        },
+    )
+
+    prompt = build_predictor_prompt(deps)
+
+    assert "Draft author reach context" in prompt
+    assert "1,200 followers" in prompt
+
+
+def test_apply_deterministic_prediction_overrides_llm_numbers():
+    output = PredictorOutput(
+        predicted_engagement_percentile=99.0,
+        predicted_total_engagement=999,
+        reasoning="Because neighbors look strong.",
+    )
+    corrected = apply_deterministic_prediction(
+        output,
+        {
+            "percentile": 72.5,
+            "total_engagement_estimate": 48,
+            "predicted_likes": 35,
+            "predicted_comments": 10,
+            "predicted_shares": 3,
+            "method": "audience_adjusted",
+            "coverage": 2,
+            "neighbor_count": 2,
+        },
+    )
+    assert corrected.predicted_engagement_percentile == 72.5
+    assert corrected.predicted_total_engagement == 48
+    assert corrected.predicted_likes == 35
+    assert corrected.predicted_comments == 10
+    assert corrected.predicted_shares == 3
+    assert corrected.reasoning == "Because neighbors look strong."
+
+
+def test_predictor_prompt_includes_voice_profile_when_present():
+    deps = EvaluationDeps(
+        draft_content="Draft post about a product launch.",
+        voice_profile={
+            "dominant_hook_type": "question",
+            "dominant_tone": "casual",
+            "dominant_writing_style": "story",
+            "avg_word_count": 120.0,
+            "avg_hashtag_count": 3.0,
+            "cta_usage_ratio": 0.8,
+            "sample_size": 7,
+        },
+    )
+
+    prompt = build_predictor_prompt(deps)
+
+    assert "subscriber's own writing style" in prompt
+    assert "question" in prompt
+    assert "casual" in prompt
+
+
+def test_predictor_prompt_omits_voice_section_when_absent():
+    prompt = build_predictor_prompt(EvaluationDeps(draft_content="Draft without a voice profile."))
+
+    assert "subscriber's own writing style" not in prompt
 
 
 def test_predictor_agent_returns_structured_output_with_test_model():
@@ -112,6 +277,9 @@ def test_predictor_and_diagnostics_integrate_with_orchestrator():
     assert set(state.predictor_result) == {
         "predicted_engagement_percentile",
         "predicted_total_engagement",
+        "predicted_likes",
+        "predicted_comments",
+        "predicted_shares",
         "reasoning",
     }
     assert set(state.diagnostics) == {"seo", "clarity", "tone"}

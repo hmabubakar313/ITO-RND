@@ -8,11 +8,60 @@ change how configuration is sourced later (e.g. a secrets manager).
 import json
 import os
 from dataclasses import dataclass
-from typing import Any
+from datetime import timedelta
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 
-load_dotenv()
+from config.paths import PROJECT_ROOT, project_root, resolve_data_path, utc_artifact_stamp
+
+# Re-export path helpers for older imports (prefer config.paths in new code).
+__all__ = [
+    "AGENT_GEMINI_MODEL",
+    "GEMINI_MODEL",
+    "PYDANTIC_AI_GEMINI_MODEL",
+    "Settings",
+    "load_settings",
+    "project_root",
+    "pydantic_ai_gemini_model",
+    "resolve_data_path",
+    "sync_google_api_key",
+    "utc_artifact_stamp",
+]
+
+# Always load repo-root .env regardless of Streamlit/shell working directory.
+_PROJECT_ROOT = PROJECT_ROOT
+load_dotenv(_PROJECT_ROOT / ".env")
+
+# google-genai model id (post_analyser, embedder, etc.)
+GEMINI_MODEL = "gemini-2.5-flash-lite"
+
+# pydantic-ai evaluation agents — full flash by default for reasoning quality;
+# override with AGENT_GEMINI_MODEL in .env to match GEMINI_MODEL if you want.
+AGENT_GEMINI_MODEL = os.getenv("AGENT_GEMINI_MODEL", "gemini-2.5-flash")
+
+
+def pydantic_ai_gemini_model(model_id: Optional[str] = None) -> str:
+    """Format a Gemini model id for pydantic-ai's Google GLA provider."""
+    raw = model_id or AGENT_GEMINI_MODEL
+    if raw.startswith("google-gla:"):
+        return raw
+    if raw.startswith("google:"):
+        raw = raw.split(":", 1)[1]
+    return f"google-gla:{raw}"
+
+
+PYDANTIC_AI_GEMINI_MODEL = pydantic_ai_gemini_model()
+
+
+def sync_google_api_key() -> None:
+    """pydantic-ai's Google provider reads GOOGLE_API_KEY — mirror GEMINI_API_KEY."""
+    gemini_key = os.getenv("GEMINI_API_KEY", "")
+    if gemini_key:
+        os.environ.setdefault("GOOGLE_API_KEY", gemini_key)
+
+
+sync_google_api_key()
 
 
 @dataclass(frozen=True)
@@ -31,10 +80,42 @@ class Settings:
     # psycopg.connect() accepts directly. Empty by default so anything not
     # touching the database still runs without a .env change.
     database_url: str = ""
+    # Tier 1 discoverability: corpus-grounded SEO (default) or gemini_only baseline.
+    seo_discoverability_mode: str = "corpus"
+    corpus_benchmark_ttl_hours: int = 24
+    # Tier 2 discoverability: Google Trends via pytrends (opt-in; off by default).
+    google_trends_enabled: bool = False
+    google_trends_cache_ttl_hours: int = 12
+    google_trends_geo: str = ""
+    # T6.6: re-scrape cached author profiles after this many days.
+    profile_cache_staleness_days: int = 30
+    # Self-hosted Langfuse trace engine. Instrumentation activates only when
+    # both keys are present (opt-in).
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_host: str = "http://localhost:3001"
+    # Prediction validation pipeline (validation_pipeline/).
+    validation_window_hours: int = 48
+    validation_dev_window_minutes: Optional[int] = None
+    validation_max_posts_per_run: int = 20
+    validation_min_post_age_hours: int = 0
+    validation_data_dir: str = "data/validation"
+    # Evaluation-cycle telemetry (telemetry/).
+    telemetry_data_dir: str = "data/telemetry"
+    eval_cost_warning_usd: float = 0.10
+    eval_latency_warning_ms: int = 60000
+    eval_step_latency_warning_ms: int = 20000
+
+    def validation_window(self) -> timedelta:
+        """Delay between post publish time and scheduled re-scrape validation."""
+        if self.validation_dev_window_minutes is not None:
+            return timedelta(minutes=self.validation_dev_window_minutes)
+        return timedelta(hours=self.validation_window_hours)
 
 
 def load_settings() -> Settings:
-    load_dotenv(override=True)
+    load_dotenv(_PROJECT_ROOT / ".env", override=True)
+    sync_google_api_key()
     return Settings(
         apify_api_token=os.getenv("APIFY_API_TOKEN", ""),
         apify_actor_id=os.getenv("APIFY_ACTOR_ID", ""),
@@ -44,7 +125,39 @@ def load_settings() -> Settings:
         raw_data_dir=os.getenv("RAW_DATA_DIR", "data/raw"),
         default_search_limit=int(os.getenv("DEFAULT_SEARCH_LIMIT", "20")),
         database_url=os.getenv("DATABASE_URL", ""),
+        seo_discoverability_mode=os.getenv("SEO_DISCOVERABILITY_MODE", "corpus"),
+        corpus_benchmark_ttl_hours=int(os.getenv("CORPUS_BENCHMARK_TTL_HOURS", "24")),
+        google_trends_enabled=_env_bool("GOOGLE_TRENDS_ENABLED", default=False),
+        google_trends_cache_ttl_hours=int(os.getenv("GOOGLE_TRENDS_CACHE_TTL_HOURS", "12")),
+        google_trends_geo=os.getenv("GOOGLE_TRENDS_GEO", ""),
+        profile_cache_staleness_days=int(os.getenv("PROFILE_CACHE_STALENESS_DAYS", "30")),
+        langfuse_public_key=os.getenv("LANGFUSE_PUBLIC_KEY", ""),
+        langfuse_secret_key=os.getenv("LANGFUSE_SECRET_KEY", ""),
+        langfuse_host=os.getenv("LANGFUSE_HOST", "http://localhost:3001"),
+        validation_window_hours=int(os.getenv("VALIDATION_WINDOW_HOURS", "48")),
+        validation_dev_window_minutes=_env_optional_int("VALIDATION_DEV_WINDOW_MINUTES"),
+        validation_max_posts_per_run=int(os.getenv("VALIDATION_MAX_POSTS_PER_RUN", "20")),
+        validation_min_post_age_hours=int(os.getenv("VALIDATION_MIN_POST_AGE_HOURS", "0")),
+        validation_data_dir=os.getenv("VALIDATION_DATA_DIR", "data/validation"),
+        telemetry_data_dir=os.getenv("TELEMETRY_DATA_DIR", "data/telemetry"),
+        eval_cost_warning_usd=float(os.getenv("EVAL_COST_WARNING_USD", "0.10")),
+        eval_latency_warning_ms=int(os.getenv("EVAL_LATENCY_WARNING_MS", "60000")),
+        eval_step_latency_warning_ms=int(os.getenv("EVAL_STEP_LATENCY_WARNING_MS", "20000")),
     )
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_optional_int(name: str) -> Optional[int]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    return int(raw)
 
 
 def _parse_cookies(raw: str) -> list[dict[str, Any]]:

@@ -1,16 +1,20 @@
-"""LinkedIn profile scraper, backed by the curious_coder/linkedin-profile-scraper
+"""LinkedIn profile scraper, backed by the harvestapi/linkedin-profile-scraper
 Apify actor.
 
 Why this exists: the post-search scraper (linkedin_scraper.py) has no way to
 tell whether a post did well because it's genuinely good content or because
 its author has a huge following. This scraper fetches author-level data
-(follower count, industry, current company, etc.) so engagement can later be
-normalized by audience size instead of producing misleading "patterns".
+(follower count, connections, headline, etc.) for PERSONAL-profile authors
+so engagement can later be normalized by audience size instead of producing
+misleading "patterns". (Business/company authors never need this scraper —
+their follower count is already free in the post-search scrape's
+``author.info`` field; see ``processors/profile_enricher.py``.)
 
-Unlike the post scraper, this actor needs an authenticated LinkedIn session
-(cookies) to load profile pages. Cookies are read from Settings only - never
-hardcoded, logged, or echoed back in error messages - since they're
-effectively a login credential for the LinkedIn account that exported them.
+Unlike some other LinkedIn actors, harvestapi/linkedin-profile-scraper does
+NOT require an authenticated LinkedIn session/cookies - it works from plain
+profile URLs. ``linkedin_cookies`` support is kept here only because
+``Settings`` is shared across actor variants; it's a no-op for this actor
+as long as ``LINKEDIN_COOKIES`` is left unset.
 """
 
 from typing import Any, Optional
@@ -19,6 +23,8 @@ from apify_client import ApifyClient
 
 from config.settings import Settings
 from scrapers.base_scraper import BaseScraper
+from scrapers.result import ScrapeResult
+from telemetry.apify import apify_run_record_from_response, save_apify_run
 
 
 class LinkedInProfileScraper(BaseScraper):
@@ -38,13 +44,23 @@ class LinkedInProfileScraper(BaseScraper):
         self._settings = settings
         self._client = client or ApifyClient(settings.apify_api_token)
 
-    def fetch_samples(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def fetch_samples(
+        self,
+        params: dict[str, Any],
+        *,
+        context: Optional[str] = None,
+        persist_telemetry: bool = True,
+    ) -> ScrapeResult:
         """Fetch profile data for the LinkedIn profile URLs given in params.
 
         Expected params:
             profileUrls (required): list[str] of LinkedIn profile URLs.
             Any other keys (e.g. proxy config) are passed straight through
             to the actor untouched.
+
+        Only personal-profile URLs should ever be passed in — never
+        business/company page URLs, which don't need a paid scrape at all
+        (see processors/profile_enricher.py::collect_personal_profile_urls).
         """
         profile_urls = params.get("profileUrls", [])
         if not profile_urls:
@@ -66,4 +82,14 @@ class LinkedInProfileScraper(BaseScraper):
 
         run = self._client.actor(self._settings.apify_profile_actor_id).call(run_input=run_input)
         dataset_id = run["defaultDatasetId"]
-        return self._client.dataset(dataset_id).list_items().items
+        items = self._client.dataset(dataset_id).list_items().items
+        record = apify_run_record_from_response(
+            run,
+            actor_id=self._settings.apify_profile_actor_id,
+            scraper="linkedin_profiles",
+            item_count=len(items),
+            context=context,
+        )
+        if persist_telemetry:
+            save_apify_run(record, self._settings)
+        return ScrapeResult(items=items, run_record=record)

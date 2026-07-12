@@ -19,20 +19,39 @@ from fastapi import FastAPI, HTTPException
 from pgvector.psycopg import register_vector
 
 from agents.diagnostics import build_diagnostic_agents
+from agents.observability import configure_observability
 from agents.orchestrator import run_evaluation_cycle
 from agents.predictor import build_predictor_agent
 from agents.schemas import PostEvaluationState
 from agents.variant_engine import build_variant_engine
 from api.schemas import EvaluateRequest, SimilarPost, SimilarPostsRequest, SimilarPostsResponse
-from config.settings import load_settings
+from config.settings import load_settings, pydantic_ai_gemini_model
 from processors.embedder import embed_query
 from storage.vector_store import find_similar, get_connection
+from telemetry.collector import RunMetadataCollector
 
 settings = load_settings()
-predictor_agent = build_predictor_agent()
-diagnostic_agents = build_diagnostic_agents()
+configure_observability(settings)
+_eval_model = pydantic_ai_gemini_model()
+predictor_agent = build_predictor_agent(_eval_model)
+diagnostic_agents = build_diagnostic_agents(_eval_model)
 
 app = FastAPI(title="ITO Post Similarity API")
+
+# Telemetry: expose Prometheus metrics at /metrics for the local Prometheus
+# scraper (see docker-compose.yml's `prometheus` service + deploy/telemetry/).
+# This publishes request rate, latency histograms, and status-code counters
+# for every route — the app-level half of the monolith stack's telemetry
+# (cAdvisor/node-exporter cover the container/host half).
+#
+# Imported optionally so the app — and the existing mocked test suite — still
+# runs if prometheus-fastapi-instrumentator isn't installed in a given env.
+try:
+    from prometheus_fastapi_instrumentator import Instrumentator
+
+    Instrumentator().instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
+except ImportError:
+    pass
 
 
 @app.get("/health")
@@ -43,7 +62,7 @@ def health() -> dict[str, str]:
 @app.post("/api/v1/similar-posts", response_model=SimilarPostsResponse)
 def similar_posts(request: SimilarPostsRequest) -> SimilarPostsResponse:
     try:
-        query_vector = embed_query(request.content, settings)
+        query_vector, _prompt_tokens = embed_query(request.content, settings)
     except ValueError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -56,7 +75,7 @@ def similar_posts(request: SimilarPostsRequest) -> SimilarPostsResponse:
         # register the adapter immediately so `query_vector` (a numpy
         # array) can be passed directly as a query parameter.
         register_vector(conn)
-        rows = find_similar(conn, query_vector, limit=request.limit)
+        rows = find_similar(conn, query_vector, limit=request.limit, user_id=request.user_id)
     finally:
         conn.close()
 
@@ -69,14 +88,21 @@ def similar_posts(request: SimilarPostsRequest) -> SimilarPostsResponse:
 @app.post("/api/v1/evaluate", response_model=PostEvaluationState)
 async def evaluate(request: EvaluateRequest) -> PostEvaluationState:
     """Run the async evaluation cycle end-to-end over HTTP."""
-    # Building the hook is pure Python (no I/O until it's awaited inside the
-    # cycle's finalize stage), so it's cheap to construct fresh per request
-    # with the caller-selected strategy rather than fixing one at startup.
+    resolved_seo_mode = request.seo_mode or settings.seo_discoverability_mode
+    collector = RunMetadataCollector(
+        settings=settings,
+        user_id=request.user_id,
+        agent_model=_eval_model,
+        variant_strategy=request.variant_strategy,
+        reembed_variant_neighbors=request.reembed_variant_neighbors,
+        seo_mode=resolved_seo_mode,
+    )
     variant_hook = build_variant_engine(
         predictor_agent,
         strategy=request.variant_strategy,
         reembed_neighbors=request.reembed_variant_neighbors,
         settings=settings,
+        collector=collector,
     )
     try:
         return await run_evaluation_cycle(
@@ -85,6 +111,13 @@ async def evaluate(request: EvaluateRequest) -> PostEvaluationState:
             predictor=predictor_agent,
             diagnostics=diagnostic_agents,
             finalize=variant_hook,
+            user_id=request.user_id,
+            use_voice_profile=request.use_voice_profile,
+            seo_mode=request.seo_mode,
+            use_google_trends=request.use_google_trends,
+            collector=collector,
+            variant_strategy=request.variant_strategy,
+            reembed_variant_neighbors=request.reembed_variant_neighbors,
         )
     except ValueError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -30,6 +30,7 @@ from pgvector.psycopg import register_vector
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent))
 
 from config.settings import load_settings  # noqa: E402
+from dashboard.pipeline_ui import render_corpus_sidebar  # noqa: E402
 from processors.embedder import embed_query  # noqa: E402
 from storage.vector_store import find_similar, get_connection  # noqa: E402
 
@@ -56,6 +57,8 @@ if not settings.database_url:
     missing_config.append("DATABASE_URL")
 
 with st.sidebar:
+    render_corpus_sidebar(settings)
+    st.markdown("---")
     st.header("Query")
     draft_content = st.text_area(
         "Draft post text",
@@ -65,6 +68,12 @@ with st.sidebar:
         "against historical posts.",
     )
     limit = st.slider("Number of similar posts to return", min_value=1, max_value=50, value=10)
+    user_id = st.text_input(
+        "Subscriber user_id (optional)",
+        value="",
+        help="When set, retrieval is scoped to this subscriber's own posts first, falling back "
+        "to the global corpus automatically if they don't have enough of their own yet.",
+    ).strip() or None
     run_clicked = st.button(
         "\u25b6 Find similar posts",
         type="primary",
@@ -81,7 +90,7 @@ if run_clicked:
     try:
         status.info("Embedding draft text via Gemini (task_type=RETRIEVAL_QUERY)...")
         embed_start = time.perf_counter()
-        query_vector = embed_query(draft_content, settings)
+        query_vector, _prompt_tokens = embed_query(draft_content, settings)
         embed_ms = (time.perf_counter() - embed_start) * 1000
 
         status.info("Running cosine-distance query against the posts table...")
@@ -89,7 +98,7 @@ if run_clicked:
         try:
             register_vector(conn)
             sql_start = time.perf_counter()
-            rows = find_similar(conn, query_vector, limit=limit)
+            rows = find_similar(conn, query_vector, limit=limit, user_id=user_id)
             sql_ms = (time.perf_counter() - sql_start) * 1000
         finally:
             conn.close()
